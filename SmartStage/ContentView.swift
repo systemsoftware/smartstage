@@ -1,9 +1,6 @@
 import SwiftUI
 import FoundationModels
-
-#if os(macOS)
 import AppKit
-#endif
 
 enum Status: String, CaseIterable {
     case modified = "modified"
@@ -29,6 +26,8 @@ struct ContentView: View {
     @State private var working = false
     @State private var committed = false
     @State private var errorMessage: String?
+
+    @Environment(\.appearsActive) var appearsActive
 
     var body: some View {
         VStack {
@@ -63,18 +62,89 @@ struct ContentView: View {
             Text(errorMessage ?? "")
         }
     }
-    
+
     @Environment(\.scenePhase) private var scenePhase
     @State private var files: [GitFileEntry] = []
     @State private var staging = false
 
+    private enum RemoteSheet: Identifiable {
+        case add
+        case credentials(name: String, address: String)
+
+        var id: String {
+            switch self {
+            case .add: return "add"
+            case .credentials(let name, _): return "credentials-" + name
+            }
+        }
+    }
+
+    @State private var remoteSheet: RemoteSheet?
+    @State private var showRemotes = false
+    @State private var remotes: [String: String] = [:]
+    @State private var httpsPushURLs: [String: String] = [:]
+    @State private var remoteError: String?
+    @State private var loadingRemotes = false
+
+    private var remoteNames: [String] { remotes.keys.sorted() }
+
+    @AppStorage("refreshOnFocus") var refreshOnFocus = true
+
     private var setup: some View {
         VStack(spacing: 16) {
-            if repository == nil {
-                Spacer()
+            HStack {
+                if let repo = repository {
+                    
+                    Button {
+                        repository = nil
+                    } label: {
+                        Image(systemName: "arrow.left")
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(working || staging)
+                    .help("Change repo")
+                    
+                    Button {
+                        showRemotes.toggle()
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remotes")
+                    .accessibilityLabel("Remotes")
+                    .disabled(working || staging)
+                    .popover(isPresented: $showRemotes) {
+                        remotesList
+                            .task { await refreshRemotes() }
+                    }
+                    .sheet(item: $remoteSheet) { sheet in
+                        switch sheet {
+                        case .add:
+                            AddRemoteSheet(repository: repo, existingNames: remoteNames) {
+                                Task { await refreshRemotes() }
+                            }
+                        case .credentials(let name, let address):
+                            RemoteCredentialSheet(repository: repo, name: name, address: address)
+                        }
+                    }
+                }
+
+                FolderPickerView(repository: $repository, errorMessage: $errorMessage)
+                    .disabled(working || staging)
+
+                if repository != nil {
+                    Button {
+                        Task { await refreshStatus() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .contextMenu {
+                        Toggle("Refresh on window focus", isOn: $refreshOnFocus)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(working || staging)
+                }
             }
-            FolderPickerView(repository: $repository, errorMessage: $errorMessage)
-                .disabled(working || staging)
             if repository != nil {
                 HStack {
                     Picker("Message from", selection: $onlyStaged) {
@@ -87,9 +157,9 @@ struct ContentView: View {
                         .toggleStyle(.checkbox)
                 }
                 .disabled(working || staging)
-                
-                
-                GitStatusListView(files: files) { file, shouldStage in
+
+
+                GitStatusListView(files: files, repo: repository, refreshFn: refreshStatus) { file, shouldStage in
                     let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
                     let command = shouldStage ? ["add", "--"] : ["reset", "-q", "--"]
                     Task { await updateIndex(command + paths) }
@@ -99,30 +169,167 @@ struct ContentView: View {
                     guard scenePhase == .active, !staging else { return }
                     await refreshStatus()
                 }
-                .onChange(of: repository) { files = [] }
-            } else {
-                Spacer()
-            }
+                .onChange(of: appearsActive) { _,n in
+                    print("Refreshing...")
+                    if !n || !refreshOnFocus { return }
+                    Task { await refreshStatus() }
+                }
+                .onChange(of: repository) {
+                    files = []
+                    remotes = [:]
+                    httpsPushURLs = [:]
+                    remoteError = nil
+                }
+                .task(id: repository) { await refreshRemotes() }
 
-            HStack {
-                if working || staging {
-                    ProgressView().controlSize(.small)
-                    Text(staging ? "Updating staged changes…" : "Generating message…")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                } else {
-                    Spacer()
-                    Button("Stage All") {
-                        Task { await updateIndex(["add", "-A"]) }
+                HStack {
+                    if working || staging {
+                        ProgressView().controlSize(.small)
+                        Text(staging ? "Updating staged changes…" : "Generating message…")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    } else {
+                        Spacer()
+                        Button("Stage All") {
+                            Task { await updateIndex(["add", "-A"]) }
+                        }
+                        .disabled(!files.contains { $0.worktree != .unmodified })
                     }
-                    .disabled(repository == nil || !files.contains { $0.worktree != .unmodified })
+                    Button("Generate Message") {
+                        Task { await generate() }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working || staging)
                 }
-                Button("Generate Message") {
-                    Task { await generate() }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(repository == nil || working || staging)
+            } else {
+                RecentRepoView(repo: $repository)
             }
+        }
+    }
+
+    @State var confirmRemoveRemote = ""
+    @State var showConfirmRemoveRemote = false
+
+    private var remotesList: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Remotes").font(.headline)
+                Spacer()
+                Button {
+                    showRemotes = false
+                    remoteSheet = .add
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.plain)
+                .help("Add Remote")
+                .accessibilityLabel("Add Remote")
+            }
+            if loadingRemotes && remotes.isEmpty {
+                ProgressView("Loading remotes…").controlSize(.small)
+            } else if let remoteError {
+                Text(remoteError).foregroundStyle(.secondary)
+            } else if remoteNames.isEmpty {
+                Text("No remotes configured").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(remoteNames, id: \.self) { name in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(name).fontWeight(.medium)
+                                    Spacer()
+                                    if let target = httpsPushURLs[name] {
+                                        Button {
+                                            showRemotes = false
+                                            remoteSheet = .credentials(name: name, address: target)
+                                        } label: {
+                                            Label("Set Credentials", systemImage: "key")
+                                                .labelStyle(.iconOnly)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Set Credentials for \(name)")
+                                        .accessibilityLabel("Set Credentials for \(name)")
+                                    }
+
+                                    Button(role:.destructive) {
+                                        confirmRemoveRemote = name
+                                        showConfirmRemoveRemote = true
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .alert("Are you sure you want to remove \(confirmRemoveRemote)?", isPresented: $showConfirmRemoveRemote, actions: {
+                                    Button("No", role:.cancel) {
+                                    showConfirmRemoveRemote = false
+                                    }
+                                    Button("Yes", role:.destructive) {
+                                        Task {
+                                            guard let repository else { return }
+                                            do {
+                                                let args = ["remote", "remove", name]
+                                                try await runGitCommand(args, in: repository)
+                                                await refreshRemotes()
+                                            } catch {
+                                                print(error)
+                                            }
+                                        }
+                                    }
+                                })
+                                Text(remotes[name] ?? "")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(height: min(CGFloat(remoteNames.count) * 52, 260))
+            }
+        }
+        .padding(16)
+        .frame(width: 360)
+    }
+
+    private func refreshRemotes() async {
+        guard let folder = repository else { return }
+        loadingRemotes = true
+        defer { loadingRemotes = false }
+        do {
+            let output = try await runGitCommand(["remote", "-v"], in: folder)
+            guard !Task.isCancelled, folder == repository else { return }
+            var entries: [String: String] = [:]
+            var pushURLs: [String: String] = [:]
+            for line in output.split(separator: "\n") {
+                let parts = line.split(separator: "\t", maxSplits: 1)
+                guard parts.count == 2 else { continue }
+                let name = String(parts[0])
+                if parts[1].hasSuffix(" (push)") {
+                    let address = String(parts[1].dropLast(" (push)".count))
+                    if pushURLs[name] == nil { pushURLs[name] = address }
+                    continue
+                }
+                guard parts[1].hasSuffix(" (fetch)") else { continue }
+                let address = String(parts[1].dropLast(" (fetch)".count))
+                var url = URLComponents(string: address)
+                if url?.user != nil || url?.password != nil {
+                    url?.user = nil
+                    url?.password = nil
+                    entries[name] = url?.string ?? "URL unavailable"
+                } else {
+                    entries[name] = address
+                }
+            }
+            remotes = entries
+            httpsPushURLs = pushURLs.compactMapValues { RemoteCredentialStore.account(for: $0) }
+            remoteError = nil
+        } catch {
+            guard !Task.isCancelled, folder == repository else { return }
+            remoteError = error.localizedDescription
         }
     }
 
@@ -163,14 +370,10 @@ struct ContentView: View {
                 .labelsHidden()
                 .disabled(working)
 
-            if includeDescription {
                 TextEditor(text: $description)
                     .border(.separator)
                     .accessibilityLabel("Description")
                     .disabled(working)
-            } else {
-                Spacer(minLength: 0)
-            }
 
             if !onlyStaged {
                 Text("The message covers all tracked changes. Git will commit only staged changes.")
@@ -195,42 +398,62 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            #if os(macOS)
             NSApp.requestUserAttention(.informationalRequest)
-            #endif
         }
     }
 
-    @AppStorage("remote") var remote = "origin"
-    @AppStorage("branch") var branch = "main"
+    @State var remote = "origin"
+    @State var branch = "main"
 
     @State var pushed = false
     @State var isPushing = false
     @State var showPush = false
     @State private var pushError: String?
+    @State private var checkingAccess = false
     @State private var draftRemote = ""
     @State private var draftBranch = ""
 
     private var success: some View {
         VStack(spacing: 12) {
+            Spacer()
             Label("Changes committed", systemImage: "checkmark.circle")
                 .font(.headline)
             Text(subject)
                 .foregroundStyle(.secondary)
                 .lineLimit(3)
 
+            Spacer()
+
+
             HStack {
+                Spacer()
                 ControlGroup {
                     Button(isPushing ? "Pushing…" : "Push") {
                         Task { await push(to: remote, branch: branch) }
                     }
+                    .task {
+                        guard let folder = repository, !isPushing, !pushed else { return }
+                        do {
+                            let pushRef = try await runGitCommand(["rev-parse", "--abbrev-ref", "@{push}"], in: folder)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                            guard let remoteName = pushRef.split(separator: "/", maxSplits: 1).first else {
+                                throw URLError(.cannotParseResponse)
+                            }
+
+                            remote = String(remoteName)
+
+                            branch = try await runGitCommand(["branch", "--show-current"], in: folder)
+                        } catch {
+                            print(error)
+                            remote = remoteNames.count == 1 ? remoteNames[0] : "origin"
+                            branch = "main"
+                        }
+                    }
                     .help("Push \(branch) to \(remote)")
                     .disabled(remote.isEmpty || branch.isEmpty)
                     Button {
-                        draftRemote = remote
-                        draftBranch = branch
-                        pushError = nil
-                        showPush = true
+                        openPushSheet(remote: remote, branch: branch)
                     } label: {
                         Image(systemName: "chevron.down")
                     }
@@ -239,7 +462,8 @@ struct ContentView: View {
                 }
                 .disabled(pushed || isPushing)
 
-                Button("New Message") {
+
+                Button("Done") {
                     pushed = false
                     isPushing = false
                     committed = false
@@ -256,17 +480,55 @@ struct ContentView: View {
         .multilineTextAlignment(.center)
     }
 
+    private func openPushSheet(remote: String, branch: String, error: String? = nil) {
+        draftRemote = remote
+        draftBranch = branch
+        pushError = error
+        showPush = true
+    }
+
+    private func pushAccount(for name: String) -> String? {
+        guard let repository, let target = httpsPushURLs[name] else { return nil }
+        switch RemoteCredentialStore.selection(repository: repository, remote: name, address: target) {
+        case .anonymous: return "Anonymous"
+        case .saved(let name): return name
+        case .previous: return "Saved for this URL"
+        case .new: return nil
+        }
+    }
+
     private var pushSheet: some View {
         let targetRemote = draftRemote.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetBranch = draftBranch.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 16) {
             Form {
-                TextField("Remote", text: $draftRemote)
+                HStack {
+                    TextField("Remote", text: $draftRemote)
+                    if !remoteNames.isEmpty {
+                        Menu {
+                            ForEach(remoteNames, id: \.self) { name in
+                                Button(name) { draftRemote = name }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                        }
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Choose a configured remote")
+                    }
+                }
                 TextField("Branch", text: $draftBranch)
+                if let account = pushAccount(for: targetRemote) {
+                    LabeledContent("Account", value: account)
+                }
             }
             .formStyle(.columns)
             .textFieldStyle(.roundedBorder)
             .disabled(isPushing)
+            .task { await refreshRemotes() }
+            .onChange(of: draftRemote) { pushError = nil }
+            .onChange(of: draftBranch) { pushError = nil }
 
             if let pushError {
                 Text(pushError)
@@ -278,12 +540,17 @@ struct ContentView: View {
             HStack {
                 if isPushing {
                     ProgressView().controlSize(.small)
-                    Text("Pushing…").foregroundStyle(.secondary)
+                    Text(checkingAccess ? "Checking…" : "Pushing…").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Cancel") { showPush = false }
                     .keyboardShortcut(.cancelAction)
                     .disabled(isPushing)
+                Button("Check Access") {
+                    Task { await push(to: targetRemote, branch: targetBranch, dryRun: true) }
+                }
+                .help("Run a dry-run push without updating the remote")
+                .disabled(isPushing || pushed || targetRemote.isEmpty || targetBranch.isEmpty)
                 Button("Push") {
                     Task { await push(to: targetRemote, branch: targetBranch) }
                 }
@@ -293,26 +560,46 @@ struct ContentView: View {
         }
         .multilineTextAlignment(.leading)
         .padding(20)
-        .frame(width: 360)
+        .frame(width: 410)
         .interactiveDismissDisabled(isPushing)
     }
 
-    private func push(to remote: String, branch: String) async {
+    private func push(to remote: String, branch: String, dryRun: Bool = false) async {
         guard let folder = repository, !isPushing, !pushed else { return }
         isPushing = true
         pushError = nil
-        defer { isPushing = false }
+        checkingAccess = dryRun
+        defer {
+            isPushing = false
+            checkingAccess = false
+        }
+        var address: String?
         do {
-            try await runGitCommand(["push", "--", remote, branch], in: folder)
+            if RemoteCredentialStore.account(for: remote) != nil {
+                address = remote
+            } else if remoteNames.contains(remote) {
+                address = try await runGitCommand(["remote", "get-url", "--push", "--", remote], in: folder)
+            }
+            let arguments = dryRun ? ["push", "--dry-run", "--", remote, branch] : ["push", "--", remote, branch]
+            try await runGitCommand(arguments, in: folder, pushURL: address, remote: remote)
+            if dryRun {
+                pushError = "Dry run succeeded. Git contacted the remote without updating it."
+                return
+            }
             self.remote = remote
             self.branch = branch
             pushed = true
             showPush = false
         } catch {
-            if showPush {
-                pushError = error.localizedDescription
+            let message = error.localizedDescription
+            if let address, URLComponents(string: address)?.host?.lowercased() == "github.com",
+               message.localizedCaseInsensitiveContains("Write access to repository not granted") {
+                let guidance = "GitHub denied write access. Check the account in Remotes and make sure its token has Contents: Read and write for this repository."
+                openPushSheet(remote: remote, branch: branch, error: guidance)
+            } else if showPush {
+                pushError = message
             } else {
-                errorMessage = error.localizedDescription
+                errorMessage = message
             }
         }
     }

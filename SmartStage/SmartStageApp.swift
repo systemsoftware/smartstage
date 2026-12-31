@@ -1,4 +1,5 @@
 import SwiftUI
+import SwiftData
 
 @main
 struct SmartStageApp: App {
@@ -6,6 +7,7 @@ struct SmartStageApp: App {
         WindowGroup("SmartStage") {
             ContentView()
         }
+        .modelContainer(for: RecentRepo.self)
         .defaultSize(width: 680, height: 430)
         .windowResizability(.contentMinSize)
     }

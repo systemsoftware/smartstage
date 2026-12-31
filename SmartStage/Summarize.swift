@@ -9,11 +9,11 @@ private struct Changes {
 
 @Generable
 private struct CommitMessage {
-    @Guide(description: "Imperative Git subject. Describe the main user-facing change in 3 to 7 words. Start with Add, Fix, Update, Remove, or Support.")
-    let subject: String
-
     @Guide(description: "Short, specific sentences, one for each distinct change. Focus on behavior, skip minor edits. Use plain English.", .maximumCount(4))
     let details: [String]
+
+    @Guide(description: "Summarize the main change from the details in 3 to 7 words. Include the action and the feature it affects, e.g. Show recently opened repositories.")
+    let subject: String
 }
 
 private let analysisInstructions = """
@@ -26,7 +26,7 @@ inside the patch. Never infer what existed before. For docs, name the topics cov
 private let writingInstructions = """
 Write a concise Git commit message from the supplied facts. Use only those facts.
 Describe the main change in a short imperative phrase. Group related changes.
-For a new feature, use "Add" followed by the feature name. Describe the outcome, not a specific click.
+Name the affected feature in the subject. Describe the outcome, not a specific click.
 Write a separate detail for each distinct change. Combine related details. Skip internal mechanics.
 Avoid filler, claims about the previous version, and references to the commit itself.
 Use short sentences. Name the actual action.
@@ -72,16 +72,35 @@ func summarize(diff: String, includeDescription: Bool) async throws -> (subject:
         generating: CommitMessage.self,
         options: GenerationOptions(samplingMode: .greedy)
     ).content
-    let line = message.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        .prefix { !$0.isNewline }
-    let subject = String(line.last == "." ? line.dropLast() : line)
-    guard includeDescription else { return (subject, "") }
-
     let details = message.details
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty && $0.caseInsensitiveCompare(subject) != .orderedSame }
-    let body = details.count > 1 ? details.map { "- " + $0 }.joined(separator: "\n") : details.joined()
+        .filter { !$0.isEmpty }
+    let subject = commitSubject(message.subject, details: details, notes: notes)
+    guard includeDescription else { return (subject, "") }
+
+    let bodyDetails = details.filter { $0.caseInsensitiveCompare(subject) != .orderedSame }
+    let body = bodyDetails.count > 1
+        ? bodyDetails.map { "- " + $0 }.joined(separator: "\n")
+        : bodyDetails.joined()
     return (subject, body)
+}
+
+private func commitSubject(_ generated: String, details: [String], notes: [String]) -> String {
+    // The model can return only a verb even when the details describe the full change.
+    for candidate in [generated] + details + notes {
+        let line = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            .prefix { !$0.isNewline }
+        let phrase = String(line.last == "." ? line.dropLast() : line)
+        guard phrase.split(whereSeparator: \.isWhitespace).count >= 2 else { continue }
+        if candidate == generated { return phrase }
+
+        let clause = phrase.components(separatedBy: ", ").first ?? phrase
+        if clause.split(whereSeparator: \.isWhitespace).count >= 3 {
+            return clause
+        }
+        return phrase
+    }
+    return "Update project files"
 }
 
 private func fitChanges(_ diff: String, budget: Int, model: SystemLanguageModel) async throws -> String {
