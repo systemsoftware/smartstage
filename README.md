@@ -6,9 +6,9 @@ SmartStage is a macOS app that drafts Git commit messages from your changes. It 
 
 You’ll need macOS 27 or later, a Mac that supports Apple Intelligence, and Xcode with the macOS 27 SDK. Turn on Apple Intelligence in System Settings and wait for the model to finish downloading.
 
-1. Open `commithelp.xcodeproj` in Xcode.
-2. Select the **commithelp** scheme and **My Mac** as the run destination.
-3. Press **⌘R** to build and run. If Xcode requests a signing team, select yours under **Signing & Capabilities** for the **commithelp** target.
+1. Open `SmartStage.xcodeproj` in Xcode.
+2. Select the **SmartStage** scheme and **My Mac** as the run destination.
+3. Press **⌘R** to build and run. If Xcode requests a signing team, select yours under **Signing & Capabilities** for the **SmartStage** target.
 
 ## Write a commit
 

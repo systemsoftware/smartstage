@@ -71,7 +71,6 @@ struct ContentView: View {
             .formStyle(.columns)
             .disabled(working)
             Spacer(minLength: 0)
-            Divider()
             HStack {
                 if working {
                     ProgressView().controlSize(.small)
@@ -152,6 +151,16 @@ struct ContentView: View {
         }
     }
 
+    @AppStorage("remote") var remote = "origin"
+    @AppStorage("branch") var branch = "main"
+
+    @State var pushed = false
+    @State var isPushing = false
+    @State var showPush = false
+    @State private var pushError: String?
+    @State private var draftRemote = ""
+    @State private var draftBranch = ""
+
     private var success: some View {
         VStack(spacing: 12) {
             Label("Changes committed", systemImage: "checkmark.circle")
@@ -159,14 +168,104 @@ struct ContentView: View {
             Text(subject)
                 .foregroundStyle(.secondary)
                 .lineLimit(3)
-            Button("New Message") {
-                committed = false
-                subject = ""
-                description = ""
+
+            HStack {
+                ControlGroup {
+                    Button(isPushing ? "Pushing…" : "Push") {
+                        Task { await push(to: remote, branch: branch) }
+                    }
+                    .help("Push \(branch) to \(remote)")
+                    .disabled(remote.isEmpty || branch.isEmpty)
+                    Button {
+                        draftRemote = remote
+                        draftBranch = branch
+                        pushError = nil
+                        showPush = true
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .accessibilityLabel("Choose remote and branch")
+                    .help("Choose remote and branch")
+                }
+                .disabled(pushed || isPushing)
+
+                Button("New Message") {
+                    stagedAll = false
+                    pushed = false
+                    isPushing = false
+                    committed = false
+                    subject = ""
+                    description = ""
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(isPushing)
             }
-            .keyboardShortcut(.defaultAction)
+            .sheet(isPresented: $showPush) {
+                pushSheet
+            }
         }
         .multilineTextAlignment(.center)
+    }
+
+    private var pushSheet: some View {
+        let targetRemote = draftRemote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBranch = draftBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 16) {
+            Form {
+                TextField("Remote", text: $draftRemote)
+                TextField("Branch", text: $draftBranch)
+            }
+            .formStyle(.columns)
+            .textFieldStyle(.roundedBorder)
+            .disabled(isPushing)
+
+            if let pushError {
+                Text(pushError)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            HStack {
+                if isPushing {
+                    ProgressView().controlSize(.small)
+                    Text("Pushing…").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Cancel") { showPush = false }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isPushing)
+                Button("Push") {
+                    Task { await push(to: targetRemote, branch: targetBranch) }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(isPushing || pushed || targetRemote.isEmpty || targetBranch.isEmpty)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .padding(20)
+        .frame(width: 360)
+        .interactiveDismissDisabled(isPushing)
+    }
+
+    private func push(to remote: String, branch: String) async {
+        guard let folder = repository, !isPushing, !pushed else { return }
+        isPushing = true
+        pushError = nil
+        defer { isPushing = false }
+        do {
+            try await runGitCommand(["push", "--", remote, branch], in: folder)
+            self.remote = remote
+            self.branch = branch
+            pushed = true
+            showPush = false
+        } catch {
+            if showPush {
+                pushError = error.localizedDescription
+            } else {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func unavailable(_ message: String) -> some View {

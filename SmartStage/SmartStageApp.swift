@@ -1,12 +1,12 @@
 import SwiftUI
 
 @main
-struct commithelpApp: App {
+struct SmartStageApp: App {
     var body: some Scene {
         WindowGroup("SmartStage") {
             ContentView()
         }
-        .defaultSize(width: 480, height: 230)
+        .defaultSize(width: 680, height: 430)
         .windowResizability(.contentMinSize)
     }
 }
