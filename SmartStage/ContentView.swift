@@ -70,31 +70,39 @@ struct ContentView: View {
 
     private var setup: some View {
         VStack(spacing: 16) {
+            if repository == nil {
+                Spacer()
+            }
             FolderPickerView(repository: $repository, errorMessage: $errorMessage)
                 .disabled(working || staging)
-            HStack {
-                Picker("Message from", selection: $onlyStaged) {
-                    Text("Staged only").tag(true)
-                    Text("All tracked").tag(false)
+            if repository != nil {
+                HStack {
+                    Picker("Message from", selection: $onlyStaged) {
+                        Text("Staged only").tag(true)
+                        Text("All tracked").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    Spacer()
+                    Toggle("Include a detailed description", isOn: $includeDescription)
+                        .toggleStyle(.checkbox)
                 }
-                .pickerStyle(.segmented)
+                .disabled(working || staging)
+                
+                
+                GitStatusListView(files: files) { file, shouldStage in
+                    let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
+                    let command = shouldStage ? ["add", "--"] : ["reset", "-q", "--"]
+                    Task { await updateIndex(command + paths) }
+                }
+                .disabled(working || staging)
+                .task(id: scenePhase == .active && !staging ? repository : nil) {
+                    guard scenePhase == .active, !staging else { return }
+                    await refreshStatus()
+                }
+                .onChange(of: repository) { files = [] }
+            } else {
                 Spacer()
-                Toggle("Include a detailed description", isOn: $includeDescription)
-                    .toggleStyle(.checkbox)
             }
-            .disabled(working || staging)
-
-            GitStatusListView(files: files) { file, shouldStage in
-                let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
-                let command = shouldStage ? ["add", "--"] : ["reset", "-q", "--"]
-                Task { await updateIndex(command + paths) }
-            }
-            .disabled(working || staging)
-            .task(id: scenePhase == .active && !staging ? repository : nil) {
-                guard scenePhase == .active, !staging else { return }
-                await refreshStatus()
-            }
-            .onChange(of: repository) { files = [] }
 
             HStack {
                 if working || staging {

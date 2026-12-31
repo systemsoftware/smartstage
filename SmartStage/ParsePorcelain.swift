@@ -6,6 +6,7 @@ struct GitFileEntry: Identifiable {
     let worktree: Status
     let path: String
     let originalPath: String?
+    let porcelainCode: String
 
     var isStaged: Bool {
         staged != .unmodified && staged != .untracked && staged != .ignored
@@ -68,12 +69,12 @@ func parsePorcelainV2Z(_ output: String) -> [GitFileEntry] {
         case "?":
             // ? <path>
             let path = String(token.dropFirst(2))
-            entries.append(GitFileEntry(staged: .untracked, worktree: .untracked, path: path, originalPath: nil))
+            entries.append(GitFileEntry(staged: .untracked, worktree: .untracked, path: path, originalPath: nil, porcelainCode: String(token)))
 
         case "!":
             // ! <path>
             let path = String(token.dropFirst(2))
-            entries.append(GitFileEntry(staged: .ignored, worktree: .ignored, path: path, originalPath: nil))
+            entries.append(GitFileEntry(staged: .ignored, worktree: .ignored, path: path, originalPath: nil, porcelainCode: String(token)))
 
         case "#":
             // Optional header lines (when --branch or --show-stash is passed)
@@ -91,5 +92,5 @@ private func makeEntry(xy: Substring, path: String, originalPath: String?) -> Gi
     let chars = Array(xy)
     let x = chars.count > 0 ? Status(porcelainCode: chars[0]) ?? .unmodified : .unmodified
     let y = chars.count > 1 ? Status(porcelainCode: chars[1]) ?? .unmodified : .unmodified
-    return GitFileEntry(staged: x, worktree: y, path: path, originalPath: originalPath)
+    return GitFileEntry(staged: x, worktree: y, path: path, originalPath: originalPath, porcelainCode: String(xy))
 }
