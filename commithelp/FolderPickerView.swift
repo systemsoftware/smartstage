@@ -2,42 +2,29 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct FolderPickerView: View {
+    @Binding var repository: URL?
+    @Binding var errorMessage: String?
     @State private var isShowingPicker = false
-    @State private var selectedFolderURL: URL?
-    @Binding var state: State
 
     var body: some View {
-        VStack(spacing: 12) {
-            Button("Choose Folder") {
+        HStack {
+            Label("Repository", systemImage: "folder")
+            Text(repository?.path ?? "No folder selected")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Choose…") {
                 isShowingPicker = true
             }
-
-            if let url = selectedFolderURL {
-                Text(url.path(percentEncoded: false))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
         }
-        .fileImporter(
-            isPresented: $isShowingPicker,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
+        .fileImporter(isPresented: $isShowingPicker, allowedContentTypes: [.folder]) { result in
             switch result {
-            case .success(let urls):
-                guard let folderURL = urls.first else { return }
-                selectedFolderURL = folderURL
-                accessFolder(folderURL)
+            case .success(let folder):
+                repository = folder
             case .failure(let error):
-                print("Folder selection failed: \(error.localizedDescription)")
+                errorMessage = error.localizedDescription
             }
         }
-    }
-
-    private func accessFolder(_ url: URL) {
-        guard url.startAccessingSecurityScopedResource() else { return }
-        defer { url.stopAccessingSecurityScopedResource() }
-
-        state.cwd = url
     }
 }

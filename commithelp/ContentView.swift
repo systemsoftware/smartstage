@@ -1,115 +1,192 @@
 import SwiftUI
 import FoundationModels
-import SwiftData
 
-@MainActor
-@Observable
-final class State {
-    var cwd: URL? = nil
-}
+#if os(macOS)
+import AppKit
+#endif
 
 struct ContentView: View {
-    
-    private var model = SystemLanguageModel.default
-    
-    @State var suggestedCommitMessage = ""
-    @State var suggestedCommitBody = ""
-    @State private var state = State()
-    
-    @State var loading = false
+    private let model = SystemLanguageModel.default
 
-        var body: some View {
-                switch model.availability {
-                case .available:
-                    if suggestedCommitMessage.isEmpty {
-                        SummarizeView(msg: $suggestedCommitMessage, bdy: $suggestedCommitBody, state: $state, loading: $loading)
-                    } else {
-                        CommitView(msg: $suggestedCommitMessage, bdy: $suggestedCommitBody, state: $state)
-                    }
-                case .unavailable(.deviceNotEligible):
-                    ContentUnavailableView("Unavailable", systemImage: "apple.intelligence.badge.xmark", description: Text("Your device is not supported."))
-                case .unavailable(.modelNotReady):
-                    ContentUnavailableView("Unavailable", systemImage: "apple.intelligence", description: Text("The model isn't ready yet."))
-                case .unavailable(_):
-                    ContentUnavailableView("Unavailable", systemImage: "questionmark", description: Text("An enknown error occured"))
-                }
-    }
-}
+    @State private var repository: URL?
+    @State private var onlyStaged = true
+    @State private var includeDescription = true
+    @State private var subject = ""
+    @State private var description = ""
+    @State private var reviewing = false
+    @State private var working = false
+    @State private var committed = false
+    @State private var errorMessage: String?
 
-
-
-struct SummarizeView: View {
-    
-    @Binding var msg: String
-    @Binding var bdy: String
-    @Binding var state: State
-    @Binding var loading: Bool
-    
-    @State var onlyStaged = true
-    @State var detailedToo = true
-    
-    var body: some View {
-        if loading {
-            ProgressView()
-        } else {
-            VStack {
-            FolderPickerView(state: $state)
-                Toggle("Only Staged", isOn: $onlyStaged)
-                Toggle("Detailed Description", isOn: $detailedToo)
-                Button("Generate Commit Message") {
-                    Task {
-                        do {
-                            loading = true
-                            let diff = try runGitCommand([
-                                "--no-pager",
-                                "diff",
-                                onlyStaged ? "--cached" : "HEAD",
-                                "--no-color",
-                                "--no-ext-diff",
-                                "--no-textconv"
-                            ], state: state)
-                            msg = await summarize(text: diff, type: 1)
-                            if detailedToo {
-                                bdy = await summarize(text: diff, type: 2)
-                            }
-                            loading = false
-                        } catch {
-                            print("Failed to run command: \(error)")
-                        }
-                    }
-                }
-            }
-        }
-    }
-    
-}
-
-
-struct CommitView: View {
-    
-    @Binding var msg: String
-    @Binding var bdy: String
-    @Binding var state: State
-    
     var body: some View {
         VStack {
-            Text(msg)
-            Text(bdy)
-            Button("Commit") {
-                do {
-                    let output = try runGitCommand([
-                        "commit",
-                        "-m", msg,
-                        "-m", bdy
-                    ], state: state)
-                    print(output)
-                } catch {
-                    print("Failed to run command: \(error)")
+            switch model.availability {
+            case .available:
+                if committed {
+                    success
+                } else if reviewing {
+                    review
+                } else {
+                    setup
                 }
+            case .unavailable(.deviceNotEligible):
+                unavailable("This device doesn’t support Apple Intelligence.")
+            case .unavailable(.modelNotReady):
+                unavailable("The language model is still downloading. Try again when it’s ready.")
+            case .unavailable(.appleIntelligenceNotEnabled):
+                unavailable("Turn on Apple Intelligence in System Settings to generate messages.")
+            case .unavailable:
+                unavailable("The language model is currently unavailable.")
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 420, minHeight: 210)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .alert("SmartStage", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private var setup: some View {
+        VStack(spacing: 16) {
+            FolderPickerView(repository: $repository, errorMessage: $errorMessage)
+                .disabled(working)
+            Divider()
+            Form {
+                Picker("Changes", selection: $onlyStaged) {
+                    Text("Staged only").tag(true)
+                    Text("All tracked").tag(false)
+                }
+                .pickerStyle(.segmented)
+                Toggle("Include a detailed description", isOn: $includeDescription)
+                    .toggleStyle(.checkbox)
+            }
+            .formStyle(.columns)
+            .disabled(working)
+            Spacer(minLength: 0)
+            Divider()
+            HStack {
+                if working {
+                    ProgressView().controlSize(.small)
+                    Text("Generating message…").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Generate Message") {
+                    Task { await generate() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(repository == nil || working)
             }
         }
     }
-    
+
+    private var review: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let url = repository {
+                Label(url.lastPathComponent, systemImage: "folder")
+                    .help(url.path)
+            }
+            TextField("Subject", text: $subject, prompt: Text("Commit subject"))
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .disabled(working)
+
+            if includeDescription {
+                TextEditor(text: $description)
+                    .border(.separator)
+                    .accessibilityLabel("Description")
+                    .disabled(working)
+            } else {
+                Spacer(minLength: 0)
+            }
+
+            if !onlyStaged {
+                Text("The message covers all tracked changes. Git will commit only staged changes.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                if working {
+                    ProgressView().controlSize(.small)
+                    Text("Committing…").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Back") { reviewing = false }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(working)
+                Button("Commit Staged Changes") {
+                    Task { await commit() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(working || subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .onAppear {
+            #if os(macOS)
+            NSApp.requestUserAttention(.informationalRequest)
+            #endif
+        }
+    }
+
+    private var success: some View {
+        VStack(spacing: 12) {
+            Label("Changes committed", systemImage: "checkmark.circle")
+                .font(.headline)
+            Text(subject)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+            Button("New Message") {
+                committed = false
+                subject = ""
+                description = ""
+            }
+            .keyboardShortcut(.defaultAction)
+        }
+        .multilineTextAlignment(.center)
+    }
+
+    private func unavailable(_ message: String) -> some View {
+        ContentUnavailableView("Apple Intelligence", systemImage: "apple.intelligence",
+                               description: Text(message))
+    }
+
+    private func generate() async {
+        guard let folder = repository, !working else { return }
+        working = true
+        defer { working = false }
+        do {
+            let scope = onlyStaged ? "--cached" : "HEAD"
+            let diff = try await runGitCommand([
+                "--no-pager", "diff", scope, "--no-color", "--no-ext-diff", "--no-textconv"
+            ], in: folder)
+            guard !diff.isEmpty else {
+                errorMessage = onlyStaged ? "Stage changes in Git before generating a message." : "No tracked changes found."
+                return
+            }
+            subject = try await summarize(text: diff, type: 1)
+            description = includeDescription ? try await summarize(text: diff, type: 2) : ""
+            reviewing = true
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func commit() async {
+        guard let folder = repository, !working else { return }
+        working = true
+        defer { working = false }
+        do {
+            try await runGitCommand(["commit", "-m", subject, "-m", description], in: folder)
+            reviewing = false
+            committed = true
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
 }
-
-
