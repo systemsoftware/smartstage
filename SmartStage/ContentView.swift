@@ -5,6 +5,18 @@ import FoundationModels
 import AppKit
 #endif
 
+enum Status: String, CaseIterable {
+    case modified = "modified"
+    case untracked = "untracked"
+    case deleted = "deleted"
+    case added = "added"
+    case renamed = "renamed"
+    case copied = "copied"
+    case unmodified = "unmodified"
+    case ignored = "ignored"
+    case unmerged = "unmerged"
+}
+
 struct ContentView: View {
     private let model = SystemLanguageModel.default
 
@@ -52,53 +64,83 @@ struct ContentView: View {
         }
     }
     
-    @State var stagedAll = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var files: [GitFileEntry] = []
+    @State private var staging = false
 
     private var setup: some View {
         VStack(spacing: 16) {
             FolderPickerView(repository: $repository, errorMessage: $errorMessage)
-                .disabled(working)
-            Divider()
-            Form {
-                Picker("Changes", selection: $onlyStaged) {
+                .disabled(working || staging)
+            HStack {
+                Picker("Message from", selection: $onlyStaged) {
                     Text("Staged only").tag(true)
                     Text("All tracked").tag(false)
                 }
                 .pickerStyle(.segmented)
+                Spacer()
                 Toggle("Include a detailed description", isOn: $includeDescription)
                     .toggleStyle(.checkbox)
             }
-            .formStyle(.columns)
-            .disabled(working)
-            Spacer(minLength: 0)
+            .disabled(working || staging)
+
+            GitStatusListView(files: files) { file, shouldStage in
+                let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
+                let command = shouldStage ? ["add", "--"] : ["reset", "-q", "--"]
+                Task { await updateIndex(command + paths) }
+            }
+            .disabled(working || staging)
+            .task(id: scenePhase == .active && !staging ? repository : nil) {
+                guard scenePhase == .active, !staging else { return }
+                await refreshStatus()
+            }
+            .onChange(of: repository) { files = [] }
+
             HStack {
-                if working {
+                if working || staging {
                     ProgressView().controlSize(.small)
-                    Text("Generating message…").foregroundStyle(.secondary)
+                    Text(staging ? "Updating staged changes…" : "Generating message…")
+                        .foregroundStyle(.secondary)
                     Spacer()
                 } else {
                     Spacer()
                     Button("Stage All") {
-                        Task {
-                            guard let folder = repository, !working else { return }
-                            stagedAll = true
-                            do {
-                                try await runGitCommand(["add", "-A"], in: folder)
-                            } catch {
-                                print(error)
-                                stagedAll = false
-                            }
-                        }
+                        Task { await updateIndex(["add", "-A"]) }
                     }
-                    .disabled(stagedAll)
-                    
+                    .disabled(repository == nil || !files.contains { $0.worktree != .unmodified })
                 }
                 Button("Generate Message") {
                     Task { await generate() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(repository == nil || working)
+                .disabled(repository == nil || working || staging)
             }
+        }
+    }
+
+    private func refreshStatus() async {
+        guard let folder = repository else { return }
+        do {
+            let output = try await runGitCommand([
+                "status", "--porcelain=v2", "-z", "--untracked-files=all"
+            ], in: folder)
+            guard !Task.isCancelled else { return }
+            files = parsePorcelainV2Z(output)
+        } catch {
+            guard !Task.isCancelled else { return }
+            files = []
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func updateIndex(_ command: [String]) async {
+        guard let folder = repository, !working, !staging else { return }
+        staging = true
+        defer { staging = false }
+        do {
+            try await runGitCommand(["--literal-pathspecs"] + command, in: folder)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -190,7 +232,6 @@ struct ContentView: View {
                 .disabled(pushed || isPushing)
 
                 Button("New Message") {
-                    stagedAll = false
                     pushed = false
                     isPushing = false
                     committed = false
@@ -274,20 +315,21 @@ struct ContentView: View {
     }
 
     private func generate() async {
-        guard let folder = repository, !working else { return }
+        guard let folder = repository, !working, !staging else { return }
         working = true
         defer { working = false }
         do {
             let scope = onlyStaged ? "--cached" : "HEAD"
             let diff = try await runGitCommand([
-                "--no-pager", "diff", scope, "--no-color", "--no-ext-diff", "--no-textconv"
+                "--no-pager", "diff", scope, "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv"
             ], in: folder)
             guard !diff.isEmpty else {
                 errorMessage = onlyStaged ? "Stage changes in Git before generating a message." : "No tracked changes found."
                 return
             }
-            subject = try await summarize(text: diff, type: 1)
-            description = includeDescription ? try await summarize(text: diff, type: 2) : ""
+            let message = try await summarize(diff: diff, includeDescription: includeDescription)
+            subject = message.subject
+            description = message.body
             reviewing = true
         } catch {
             errorMessage = error.localizedDescription

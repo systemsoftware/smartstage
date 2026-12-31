@@ -8,7 +8,7 @@ struct FolderPickerView: View {
 
     var body: some View {
         HStack {
-            Label("Repository", systemImage: "folder")
+            Image(systemName: "folder")
             Text(repository?.path ?? "No folder selected")
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
