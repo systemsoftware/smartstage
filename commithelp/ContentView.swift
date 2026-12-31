@@ -1,82 +1,115 @@
-//
-//  ContentView.swift
-//  commithelp
-//
-//  Created by Bryce Agostini on 12/30/26.
-//
-
 import SwiftUI
+import FoundationModels
 import SwiftData
 
+@MainActor
+@Observable
+final class State {
+    var cwd: URL? = nil
+}
+
 struct ContentView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Query private var items: [Item]
+    
+    private var model = SystemLanguageModel.default
+    
+    @State var suggestedCommitMessage = ""
+    @State var suggestedCommitBody = ""
+    @State private var state = State()
+    
+    @State var loading = false
 
+        var body: some View {
+                switch model.availability {
+                case .available:
+                    if suggestedCommitMessage.isEmpty {
+                        SummarizeView(msg: $suggestedCommitMessage, bdy: $suggestedCommitBody, state: $state, loading: $loading)
+                    } else {
+                        CommitView(msg: $suggestedCommitMessage, bdy: $suggestedCommitBody, state: $state)
+                    }
+                case .unavailable(.deviceNotEligible):
+                    ContentUnavailableView("Unavailable", systemImage: "apple.intelligence.badge.xmark", description: Text("Your device is not supported."))
+                case .unavailable(.modelNotReady):
+                    ContentUnavailableView("Unavailable", systemImage: "apple.intelligence", description: Text("The model isn't ready yet."))
+                case .unavailable(_):
+                    ContentUnavailableView("Unavailable", systemImage: "questionmark", description: Text("An enknown error occured"))
+                }
+    }
+}
+
+
+
+struct SummarizeView: View {
+    
+    @Binding var msg: String
+    @Binding var bdy: String
+    @Binding var state: State
+    @Binding var loading: Bool
+    
+    @State var onlyStaged = true
+    @State var detailedToo = true
+    
     var body: some View {
-        NavigationViewWrapper {
-            List {
-                ForEach(items) { item in
-                    NavigationLink {
-                        Text("Item at \(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))")
-                    } label: {
-                        Text(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))
+        if loading {
+            ProgressView()
+        } else {
+            VStack {
+            FolderPickerView(state: $state)
+                Toggle("Only Staged", isOn: $onlyStaged)
+                Toggle("Detailed Description", isOn: $detailedToo)
+                Button("Generate Commit Message") {
+                    Task {
+                        do {
+                            loading = true
+                            let diff = try runGitCommand([
+                                "--no-pager",
+                                "diff",
+                                onlyStaged ? "--cached" : "HEAD",
+                                "--no-color",
+                                "--no-ext-diff",
+                                "--no-textconv"
+                            ], state: state)
+                            msg = await summarize(text: diff, type: 1)
+                            if detailedToo {
+                                bdy = await summarize(text: diff, type: 2)
+                            }
+                            loading = false
+                        } catch {
+                            print("Failed to run command: \(error)")
+                        }
                     }
                 }
-                .onDelete(perform: deleteItems)
-            }
-#if os(macOS)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
-#endif
-            .toolbar {
-#if os(iOS)
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    EditButton()
-                }
-#endif
-                ToolbarItem {
-                    Button(action: addItem) {
-                        Label("Add Item", systemImage: "plus")
-                    }
-                }
             }
         }
     }
-
-    private func addItem() {
-        withAnimation {
-            let newItem = Item(timestamp: Date())
-            modelContext.insert(newItem)
-        }
-    }
-
-    private func deleteItems(offsets: IndexSet) {
-        withAnimation {
-            for index in offsets {
-                modelContext.delete(items[index])
-            }
-        }
-    }
+    
 }
 
-fileprivate struct NavigationViewWrapper<Content: View>: View {
-    let content: () -> Content
 
+struct CommitView: View {
+    
+    @Binding var msg: String
+    @Binding var bdy: String
+    @Binding var state: State
+    
     var body: some View {
-#if os(macOS)
-        NavigationSplitView {
-            content()
-        } detail: {
-            Text("Select an item")
+        VStack {
+            Text(msg)
+            Text(bdy)
+            Button("Commit") {
+                do {
+                    let output = try runGitCommand([
+                        "commit",
+                        "-m", msg,
+                        "-m", bdy
+                    ], state: state)
+                    print(output)
+                } catch {
+                    print("Failed to run command: \(error)")
+                }
+            }
         }
-#else
-        NavigationStack {
-            content()
-        }
-#endif
     }
+    
 }
 
-#Preview {
-    ContentView()
-        .modelContainer(for: Item.self, inMemory: true)
-}
+
