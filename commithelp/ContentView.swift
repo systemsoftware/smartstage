@@ -51,6 +51,8 @@ struct ContentView: View {
             Text(errorMessage ?? "")
         }
     }
+    
+    @State var stagedAll = false
 
     private var setup: some View {
         VStack(spacing: 16) {
@@ -74,8 +76,24 @@ struct ContentView: View {
                 if working {
                     ProgressView().controlSize(.small)
                     Text("Generating message…").foregroundStyle(.secondary)
+                    Spacer()
+                } else {
+                    Spacer()
+                    Button("Stage All") {
+                        Task {
+                            guard let folder = repository, !working else { return }
+                            stagedAll = true
+                            do {
+                                try await runGitCommand(["add", "-A"], in: folder)
+                            } catch {
+                                print(error)
+                                stagedAll = false
+                            }
+                        }
+                    }
+                    .disabled(stagedAll)
+                    
                 }
-                Spacer()
                 Button("Generate Message") {
                     Task { await generate() }
                 }
