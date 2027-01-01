@@ -81,6 +81,9 @@ struct ContentView: View {
 
     @State private var remoteSheet: RemoteSheet?
     @State private var showRemotes = false
+    @State private var remoteToRemove: String?
+    @State private var removingRemote = false
+    @State private var removalError: String?
     @State private var remotes: [String: String] = [:]
     @State private var httpsPushURLs: [String: String] = [:]
     @State private var remoteError: String?
@@ -114,17 +117,29 @@ struct ContentView: View {
                     .accessibilityLabel("Remotes")
                     .disabled(working || staging)
                     .popover(isPresented: $showRemotes) {
-                        remotesList
-                            .task { await refreshRemotes() }
+                        Group {
+                            if let name = remoteToRemove {
+                                removeRemoteConfirmation(name)
+                            } else {
+                                remotesList
+                            }
+                        }
+                        .padding(16)
+                        .frame(width: 360)
+                        .task { await refreshRemotes() }
+                        .onDisappear { remoteToRemove = nil }
                     }
-                    .sheet(item: $remoteSheet) { sheet in
+                    .popover(isPresented: $showPushNow) {
+                        pushSheet
+                    }
+                    .popover(item: $remoteSheet) { sheet in
                         switch sheet {
                         case .add:
-                            AddRemoteSheet(repository: repo, existingNames: remoteNames) {
+                            AddRemoteSheet(repository: repo, existingNames: remoteNames, restoreBool: $showRemotes) {
                                 Task { await refreshRemotes() }
                             }
                         case .credentials(let name, let address):
-                            RemoteCredentialSheet(repository: repo, name: name, address: address)
+                            RemoteCredentialSheet(repository: repo, name: name, address: address, restoreBool: $showRemotes)
                         }
                     }
                 }
@@ -140,6 +155,14 @@ struct ContentView: View {
                     }
                     .contextMenu {
                         Toggle("Refresh on window focus", isOn: $refreshOnFocus)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(working || staging)
+                    
+                    Button {
+                        reviewing = true
+                    } label: {
+                        Image(systemName: "arrow.right")
                     }
                     .buttonStyle(.plain)
                     .disabled(working || staging)
@@ -170,8 +193,8 @@ struct ContentView: View {
                     await refreshStatus()
                 }
                 .onChange(of: appearsActive) { _,n in
+                    if !n || !refreshOnFocus || staging || working { return }
                     print("Refreshing...")
-                    if !n || !refreshOnFocus { return }
                     Task { await refreshStatus() }
                 }
                 .onChange(of: repository) {
@@ -207,8 +230,7 @@ struct ContentView: View {
         }
     }
 
-    @State var confirmRemoveRemote = ""
-    @State var showConfirmRemoveRemote = false
+    @State var showPushNow = false
 
     private var remotesList: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -240,6 +262,12 @@ struct ContentView: View {
                                     Text(name).fontWeight(.medium)
                                     Spacer()
                                     if let target = httpsPushURLs[name] {
+                                        
+                                        Button("Push") {
+                                            openPushSheet(remote: name, branch: "main", pushNow: true)
+                                        }
+                                       
+                                        
                                         Button {
                                             showRemotes = false
                                             remoteSheet = .credentials(name: name, address: target)
@@ -252,31 +280,17 @@ struct ContentView: View {
                                         .accessibilityLabel("Set Credentials for \(name)")
                                     }
 
-                                    Button(role:.destructive) {
-                                        confirmRemoveRemote = name
-                                        showConfirmRemoveRemote = true
+                                    Button(role: .destructive) {
+                                        removalError = nil
+                                        remoteToRemove = name
                                     } label: {
                                         Image(systemName: "trash")
                                     }
                                     .buttonStyle(.plain)
+                                    .help("Remove \(name)")
+                                    .accessibilityLabel("Remove \(name)")
+                                    .disabled(removingRemote)
                                 }
-                                .alert("Are you sure you want to remove \(confirmRemoveRemote)?", isPresented: $showConfirmRemoveRemote, actions: {
-                                    Button("No", role:.cancel) {
-                                    showConfirmRemoveRemote = false
-                                    }
-                                    Button("Yes", role:.destructive) {
-                                        Task {
-                                            guard let repository else { return }
-                                            do {
-                                                let args = ["remote", "remove", name]
-                                                try await runGitCommand(args, in: repository)
-                                                await refreshRemotes()
-                                            } catch {
-                                                print(error)
-                                            }
-                                        }
-                                    }
-                                })
                                 Text(remotes[name] ?? "")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
@@ -291,8 +305,37 @@ struct ContentView: View {
                 .frame(height: min(CGFloat(remoteNames.count) * 52, 260))
             }
         }
-        .padding(16)
-        .frame(width: 360)
+    }
+
+    private func removeRemoteConfirmation(_ name: String) -> some View {
+        VStack(spacing: 12) {
+            Text("Are you sure you want to remove \(name)?")
+            if let removalError {
+                Text(removalError)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("No", role: .cancel) {
+                    remoteToRemove = nil
+                }
+                Button("Yes", role: .destructive) {
+                    guard let folder = repository else { return }
+                    removingRemote = true
+                    Task {
+                        defer { removingRemote = false }
+                        do {
+                            try await runGitCommand(["remote", "remove", name], in: folder)
+                            guard repository == folder else { return }
+                            await refreshRemotes()
+                            remoteToRemove = nil
+                        } catch {
+                            removalError = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            .disabled(removingRemote)
+        }
     }
 
     private func refreshRemotes() async {
@@ -480,11 +523,16 @@ struct ContentView: View {
         .multilineTextAlignment(.center)
     }
 
-    private func openPushSheet(remote: String, branch: String, error: String? = nil) {
+    private func openPushSheet(remote: String, branch: String, error: String? = nil, pushNow: Bool = false) {
         draftRemote = remote
         draftBranch = branch
         pushError = error
-        showPush = true
+        if pushNow {
+            showRemotes = false
+            showPushNow = true
+        } else {
+            showPush = true
+        }
     }
 
     private func pushAccount(for name: String) -> String? {
@@ -543,7 +591,13 @@ struct ContentView: View {
                     Text(checkingAccess ? "Checking…" : "Pushing…").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel") { showPush = false }
+                Button("Cancel") {
+                    if showPushNow {
+                        showPushNow = false
+                        showRemotes = true
+                    }
+                    showPush = false
+                }
                     .keyboardShortcut(.cancelAction)
                     .disabled(isPushing)
                 Button("Check Access") {
@@ -616,7 +670,14 @@ struct ContentView: View {
         do {
             let scope = onlyStaged ? "--cached" : "HEAD"
             let diff = try await runGitCommand([
-                "--no-pager", "diff", scope, "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv"
+                "--no-pager",
+                "diff",
+                scope,
+                "--unified=3",
+                "--find-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv"
             ], in: folder)
             guard !diff.isEmpty else {
                 errorMessage = onlyStaged ? "Stage changes in Git before generating a message." : "No tracked changes found."

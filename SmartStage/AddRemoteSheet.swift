@@ -9,15 +9,17 @@ struct AddRemoteSheet: View {
     @State private var saving = false
     @State private var added = false
     @State private var errorMessage: String?
-
+    @Binding private var restoreBool: Bool
+    
     let repository: URL
     let existingNames: [String]
     let onAdded: () -> Void
 
-    init(repository: URL, existingNames: [String], onAdded: @escaping () -> Void) {
+    init(repository: URL, existingNames: [String], restoreBool: Binding<Bool>, onAdded: @escaping () -> Void,) {
         self.repository = repository
         self.existingNames = existingNames
         self.onAdded = onAdded
+        _restoreBool = restoreBool
         _remoteName = State(initialValue: existingNames.contains("origin") ? "" : "origin")
     }
 
@@ -51,8 +53,6 @@ struct AddRemoteSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Add Remote").font(.headline)
-
             Form {
                 TextField("Name", text: $remoteName, prompt: Text("upstream"))
                     .disabled(added)
@@ -83,11 +83,18 @@ struct AddRemoteSheet: View {
             HStack {
                 if saving { ProgressView().controlSize(.small) }
                 Spacer()
-                Button(added ? "Close" : "Cancel") { dismiss() }
+                Button(added ? "Close" : "Cancel") {
+                    dismiss()
+                    restoreBool = true
+                }
                     .keyboardShortcut(.cancelAction)
                     .disabled(saving)
                 Button(added ? "Save Account" : "Add Remote") {
-                    Task { await save() }
+                    Task {
+                    await save()
+                    dismiss()
+                    restoreBool = true
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(saving || name.isEmpty || address.isEmpty || validationError != nil || !account.isValid)
@@ -231,13 +238,15 @@ struct RemoteCredentialSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var account: AccountDraft
+    @Binding private var restoreBool: Bool
 
-    init(repository: URL, name: String, address: String) {
+    init(repository: URL, name: String, address: String, restoreBool: Binding<Bool>) {
         self.repository = repository
         self.name = name
         self.address = address
         let selection = RemoteCredentialStore.selection(repository: repository, remote: name, address: address)
         _account = State(initialValue: AccountDraft(address: address, selection: selection))
+        _restoreBool = restoreBool
     }
 
     var body: some View {
@@ -257,12 +266,16 @@ struct RemoteCredentialSheet: View {
             if let error = account.error { Text(error).foregroundStyle(.red) }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
+                Button("Cancel") {
+                    dismiss()
+                    restoreBool = true
+                }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
                     do {
                         try account.save(repository: repository, remote: name, address: address)
                         dismiss()
+                        restoreBool = true
                     } catch {
                         account.error = error.localizedDescription
                     }

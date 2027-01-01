@@ -54,6 +54,15 @@ struct GitStatusListView: View {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
                     Divider()
+                    Button("Move to Trash") {
+                        do {
+                                   var resultingURL: NSURL?
+                                   try FileManager.default.trashItem(at: url, resultingItemURL: &resultingURL)
+                                   print("Moved to trash at: \(resultingURL?.path ?? "unknown")")
+                               } catch {
+                                   print("Failed to move item to trash: \(error.localizedDescription)")
+                               }
+                    }
                     Button("Discard Local Changes") {
                         showConfirmRestore = true
                     }
